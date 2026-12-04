@@ -32,8 +32,8 @@ not that the app works there.
 | Decoding songs (FFmpeg) | **First version done, tested on Linux**: sample-exact seeking (MP3s too), damaged frames skipped, same quality tag and track choice as the Kotlin app |
 | Sound output (miniaudio) | **First version done, tested on Linux** (PulseAudio/PipeWire; played to the silent test device here, not yet listened to) |
 | `sonica-play`, a command-line player for trying the engine | **Works on Linux** |
-| Windows, macOS | **Builds in CI** (written, not yet run: the repository isn't on GitHub yet). Never tried on a Windows PC or a Mac |
-| iPhone | **Builds in CI** (compiles and links only; same note). No app yet; can only be built on GitHub's Macs from here |
+| Windows, macOS | **Builds and passes every test in CI**: the sound is bit-identical to the Kotlin on all 28 sound cases on Windows (Visual Studio) and on Apple Silicon Macs, and `sonica-play` renders and plays a test song to the silent device (9 MB on Windows, 6.5 MB on the Mac). **Never tried on a real Windows PC or Mac** |
+| iPhone | **Builds in CI** (the engine, FFmpeg and sound output compile and link for the iPhone). No app yet; can only be built on GitHub's Macs from here |
 | Android | `libsonica.so` for the app **builds** for arm64-v8a and x86_64 (checked here with the Android NDK). Its JNI, run on a computer's Java, gives byte-identical results to the Kotlin app's own sound steps (58 checks). **Not yet on the phone** |
 | Web | `sonica-dsp.wasm` (42 KB) runs the sound chain in an AudioWorklet: **bit-identical to the Kotlin** under Node and in Chromium. The whole engine with FFmpeg builds for WebAssembly (2.1 MB, 1.0 MB compressed). **Not yet inside Jellyfin**; no screens yet |
 | The player (gapless, two lanes), Automix, DJ Deck, beat analysis, library sync, database, settings, all screens | **Not started** |
@@ -112,13 +112,14 @@ The same song with the same settings must come out the same on every device. How
 
 **Results so far: 100% bit-identical** on all 24 sound-chain cases (EQ presets on 10, 15 and 31 bands,
 headphone correction, karaoke stems, Automix effects, the limiter, mono, balance, width, crossfeed, other sample
-rates, a seek in the middle), the 4 resampler cases and dither, on Linux and in WebAssembly (Node and Chromium);
-plus 287 facts about the EQ maths (filter coefficients, response curves, presets, labels).
+rates, a seek in the middle), the 4 resampler cases and dither, on Linux (GCC), Windows (Visual Studio), Apple
+Silicon Macs (an ARM processor with a different maths library) and in WebAssembly (Node and Chromium); plus 287
+facts about the EQ maths (filter coefficients, response curves, presets, labels).
 
 One honest limit: functions like sine and power come from each system's maths library, and those can differ from
 Java's in the 16th digit. On the test sounds that never changes a sample, but two of the 287 EQ facts (a curve
 height used for drawing) differ from the Kotlin in the 16th digit, which is why those facts are compared to
-within a billionth. Windows, Mac, iPhone and Android run the same test in CI or will on the device.
+within a billionth. The iPhone and Android builds compile the same test; it runs there once it's on a device.
 
 The full rules for translating more code: [docs/IDENTICAL_SOUND.md](docs/IDENTICAL_SOUND.md).
 

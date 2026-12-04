@@ -385,7 +385,8 @@ jobs:
         id: ndk
         run: |
           sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_FULL_VERSION" > /dev/null
+          # 'yes' gets a broken pipe when sdkmanager stops reading; that's not a failure (pipefail is on).
+          (yes 2>/dev/null || true) | "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_FULL_VERSION" > /dev/null
           test -x "$sdk/ndk/$NDK_FULL_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
           echo "ndk-path=$sdk/ndk/$NDK_FULL_VERSION" >> "$GITHUB_OUTPUT"
 
