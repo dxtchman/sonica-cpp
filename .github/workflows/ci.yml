@@ -33,6 +33,7 @@ env:
   EMSDK_VERSION: "7.0.1"
   # The Android NDK. r28 is the first that builds 16 KB page-aligned libraries by default (Android 15+).
   NDK_VERSION: r28c
+  NDK_FULL_VERSION: 28.2.13676358
   # The Kotlin compiler the Sonica app builds with; the golden files come from it.
   KOTLIN_VERSION: 2.0.21
   CMAKE_BUILD_PARALLEL_LEVEL: 4
@@ -378,12 +379,15 @@ jobs:
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
 
-      - uses: nttld/setup-ndk@v1
+      # The exact NDK (r28c), from the runner's own Android SDK. (A cached download of it once came back
+      # incomplete, so it isn't cached.)
+      - name: Android NDK ${{ env.NDK_FULL_VERSION }}
         id: ndk
-        with:
-          ndk-version: ${{ env.NDK_VERSION }}
-          local-cache: true
-          add-to-path: false
+        run: |
+          sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_FULL_VERSION" > /dev/null
+          test -x "$sdk/ndk/$NDK_FULL_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "ndk-path=$sdk/ndk/$NDK_FULL_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Restore FFmpeg
         id: ffmpeg-cache
