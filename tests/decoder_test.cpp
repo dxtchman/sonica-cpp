@@ -50,6 +50,12 @@ std::string writeWav(const std::string& name, const std::vector<int16_t>& s, int
     return path;
 }
 
+/** Deletes a test file without throwing: on Windows a file still open can't be deleted. */
+void removeFile(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 std::vector<float> decodeAll(Decoder& d) {
     std::vector<float> out;
     while (d.read(out) > 0) {}
@@ -140,6 +146,7 @@ void fileTests(const std::string& dir) {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // every line shows even if a check crashes
     const int rate = 44100;
     const int frames = rate * 3;
 
@@ -163,7 +170,8 @@ int main(int argc, char** argv) {
             check(after.size() >= 2 && after[0] == want[at] && after[1] == want[at + 1], "seeking is sample-exact");
             check(std::fabs(d->positionMs() - (ms + (after.size() / 2) * 1000.0 / rate)) < 0.01, "position after a seek");
         }
-        std::filesystem::remove(path);
+        d.reset(); // close it first: Windows can't delete an open file
+        removeFile(path);
     }
     {
         const auto pcm = makeSamples(rate, 1);
@@ -177,7 +185,8 @@ int main(int argc, char** argv) {
             for (size_t i = 0; ok && i < want.size(); i++) ok = got[i * 2] == want[i] && got[i * 2 + 1] == want[i];
         }
         check(ok, "mono becomes the same on both sides");
-        std::filesystem::remove(path);
+        d.reset(); // close it first: Windows can't delete an open file
+        removeFile(path);
     }
     for (int ch : {3, 5, 6, 8}) {
         const auto pcm = makeSamples(rate / 2, ch);
@@ -191,7 +200,8 @@ int main(int argc, char** argv) {
             ok = decodeAll(*d) == want;
         }
         check(ok, std::to_string(ch) + " channels fold down to stereo");
-        std::filesystem::remove(path);
+        d.reset(); // close it first: Windows can't delete an open file
+        removeFile(path);
     }
     {
         const auto pcm = makeSamples(rate / 2, 4);
@@ -202,7 +212,9 @@ int main(int argc, char** argv) {
         check(d && d->channels() == 4 && decodeAll(*d) == toFloat(pcm), "karaoke stems stay 4 channels");
         auto plain = Decoder::open(path, {}, nullptr);
         check(plain && plain->channels() == 2, "4 channels that aren't stems fold to stereo");
-        std::filesystem::remove(path);
+        plain.reset();
+        d.reset(); // close them first: Windows can't delete an open file
+        removeFile(path);
     }
     {
         std::string err;
@@ -225,7 +237,8 @@ int main(int argc, char** argv) {
         std::string err;
         auto d = Decoder::open(path, {}, &err);
         check(d == nullptr, "random bytes are refused, not played: " + err);
-        std::filesystem::remove(path);
+        d.reset(); // close it first: Windows can't delete an open file
+        removeFile(path);
     }
     {
         check(parseGainTag("-6.54 dB") == -6.54f, "ReplayGain tag -6.54 dB");
