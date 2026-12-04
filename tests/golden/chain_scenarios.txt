@@ -1,0 +1,42 @@
+# Sound-chain test cases, read by both the Kotlin reference generator (tests/reference/kotlin/gen/GoldenGen.kt)
+# and the C++ test (tests/dsp_golden_test.cpp), so both run exactly the same settings.
+#
+# One case per line, key=value pairs. Keys (defaults in brackets):
+#   name          the case's name; its output is chain_<name>.f32
+#   input         stereo | stems | mono | six   [stereo]   (the in_<input>.f32 test signal)
+#   gain          multiply the input by this (float)  [1]
+#   rate          sample rate  [44100]
+#   eq            on | off  [off]
+#   preset        a built-in preset, "_" for spaces  [Flat]
+#   bands         10 | 15 | 31: the preset stretched to this layout  [10]
+#   preamp bass treble rg balance width vocals    numbers (rg = ReplayGain dB)
+#   guard         on | off: Prevent clipping  [on]
+#   mono crossfeed bitperfect    on | off  [off]
+#   autoeq        demo: a made-up headphone correction (see makeProfile in both generators)
+#   fx            blend | echo: Automix transition effects changing block by block
+#   flushat       call flush() before this 512-frame block (a seek)
+
+name=flat
+name=rock10 eq=on preset=Rock
+name=iso31_noguard eq=on preset=Loudness bands=31 preamp=3 guard=off bass=2 treble=3
+name=iso15_vocal eq=on preset=Vocal bands=15 preamp=-2
+name=shelves_rg eq=on bass=6 treble=-4 rg=-3
+name=rg_only rg=-6.5
+name=mono_balance mono=on balance=0.4
+name=balance_left balance=-0.7
+name=width_crossfeed width=1.8 crossfeed=on
+name=narrow width=0.3
+name=autoeq autoeq=demo
+name=autoeq_noguard autoeq=demo guard=off
+name=autoeq_eq autoeq=demo eq=on preset=Bass_boost
+name=stems input=stems vocals=0.3 eq=on preset=Pop
+name=stems_full input=stems
+name=fx_blend eq=on preset=Rock fx=blend
+name=fx_echo fx=echo
+name=hot_limiter gain=4 eq=on preset=Bass_boost guard=off
+name=rate96k_pop rate=96000 eq=on preset=Pop
+name=rate22k_treble rate=22050 eq=on preset=Treble_boost treble=4
+name=mono_input input=mono eq=on preset=Spoken_word
+name=six_channel input=six eq=on preset=Warm width=1.4
+name=bitperfect eq=on preset=Rock bitperfect=on width=2 mono=on
+name=flush_mid eq=on preset=Hip-hop flushat=16
