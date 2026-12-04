@@ -6,12 +6,16 @@
 #ifndef SONICA_H
 #define SONICA_H
 
+/* Outside extern "C": emscripten.h declares C++ templates. */
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #if defined(__EMSCRIPTEN__)
-#include <emscripten/emscripten.h>
 #define SONICA_API EMSCRIPTEN_KEEPALIVE
 #elif defined(_WIN32)
 #if defined(SONICA_SHARED_BUILD)
@@ -70,6 +74,10 @@ SONICA_API void sonica_chain_configure(sonica_chain* c, const sonica_sound_setti
 /** frames frames of in_channels-channel interleaved floats from in to out (out may be in when the channel count
  *  stays the same). Returns the output's channel count: 2 for 4-channel karaoke stems, else in_channels. */
 SONICA_API int sonica_chain_process(sonica_chain* c, const float* in, int in_channels, int frames, float* out);
+/** 1 when the last sonica_chain_process changed the sound: going back to whole numbers then needs dither. */
+SONICA_API int sonica_chain_altered(const sonica_chain* c);
+/** Makes the Automix echo's memory now (1.5 MB), off the audio thread. */
+SONICA_API void sonica_chain_prepare_fx(sonica_chain* c);
 /** Nothing to do for this many channels: samples can go through untouched (bit-perfect). */
 SONICA_API int sonica_chain_is_transparent(const sonica_chain* c, int channels);
 /** Forget the filters' memory (after a seek, or a song that doesn't follow on). */

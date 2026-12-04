@@ -1,0 +1,515 @@
+# Builds the Sonica C++ engine for every platform on every push and pull request.
+#
+#   linux             Ubuntu's FFmpeg; build, tests, and sonica-play rendering real songs (to WAV and to
+#                     miniaudio's null device: CI machines have no sound card)
+#   kotlin-reference  regenerates the golden files with the ORIGINAL Kotlin sound code and checks the C++
+#                     against them; reports (doesn't fail) when the committed files no longer match
+#   windows           MSVC, FFmpeg from vcpkg; build, tests, sonica-play smoke test
+#   macos             Apple Silicon, Sonica's own small FFmpeg (cmake/ffmpeg/build-ffmpeg.sh); build, tests, smoke test
+#   ios               the same for the iPhone: built only (CI can't run iPhone code), which proves it compiles and links
+#   android           NDK r28, arm64-v8a: builds libsonica.so for the Android app and keeps it as a download
+#   web               Emscripten: builds the WebAssembly engine, runs the tests under Node, keeps the files as a download
+#
+# Nothing here releases, deploys or uses secrets. Sonica's small FFmpeg builds are cached by the hash of
+# build-ffmpeg.sh, so they're only rebuilt when that script changes.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The web job's Emscripten version comes from apps/web/EMSDK_VERSION (the web build's own pin); this is only the
+  # fallback if that file is ever missing. Keep the two the same.
+  EMSDK_VERSION: "7.0.1"
+  # The Android NDK. r28 is the first that builds 16 KB page-aligned libraries by default (Android 15+).
+  NDK_VERSION: r28c
+  # The Kotlin compiler the Sonica app builds with; the golden files come from it.
+  KOTLIN_VERSION: 2.0.21
+  CMAKE_BUILD_PARALLEL_LEVEL: 4
+  CTEST_OUTPUT_ON_FAILURE: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux (GCC, Ubuntu FFmpeg)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config \
+            libavformat-dev libavcodec-dev libswresample-dev libavutil-dev ffmpeg
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Test
+        run: ctest --test-dir build
+
+      - name: Smoke test sonica-play
+        run: |
+          mkdir -p smoke
+          # Short songs made on the spot: 44.1 kHz FLAC, 96 kHz 24-bit FLAC, 320 kbps MP3.
+          tones="0.3*sin(2*PI*220*t)+0.1*sin(2*PI*3000*t)|0.3*sin(2*PI*330*t)+0.1*sin(2*PI*5000*t)"
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=$tones:s=44100:d=6" -c:a flac smoke/song.flac
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=$tones:s=96000:d=6" \
+            -c:a flac -sample_fmt s32 -bits_per_raw_sample 24 smoke/song96.flac
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "aevalsrc=$tones:s=44100:d=6" \
+            -c:a libmp3lame -b:a 320k smoke/song.mp3
+
+          play=build/tools/sonica-play/sonica-play
+          "$play" --version
+          # The whole path into a WAV file: decode, Rock EQ, clipping guard, limiter.
+          "$play" smoke/song.flac --eq --preset Rock --wav smoke/out.wav
+          python3 .github/scripts/check_wav.py smoke/out.wav 6 44100
+          # 96 kHz through EQ and width, converted to 48 kHz by Sonica's resampler.
+          "$play" smoke/song96.flac --eq --preset Rock --width 1.4 --rate 48000 --wav smoke/out48.wav
+          python3 .github/scripts/check_wav.py smoke/out48.wav 6 48000
+          # Real-time playback through miniaudio, to its null device.
+          timeout 60 "$play" smoke/song.mp3 --eq --preset Rock --null --seconds 2
+
+  kotlin-reference:
+    name: Kotlin reference (golden files)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache the Kotlin compiler
+        id: kotlinc-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/kotlinc-${{ env.KOTLIN_VERSION }}
+          key: kotlinc-${{ env.KOTLIN_VERSION }}
+
+      - name: Install the Kotlin compiler ${{ env.KOTLIN_VERSION }}
+        run: |
+          dir="$HOME/kotlinc-$KOTLIN_VERSION"
+          if [ ! -x "$dir/kotlinc/bin/kotlinc" ]; then
+            rm -rf "$dir" && mkdir -p "$dir"
+            curl -sSfL -o "$RUNNER_TEMP/kotlin.zip" \
+              "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+            unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$dir"
+          fi
+          # Ahead of any Kotlin the runner image already has.
+          echo "$dir/kotlinc/bin" >> "$GITHUB_PATH"
+
+      - name: Check the Kotlin compiler
+        run: |
+          command -v kotlinc
+          v="$(kotlinc -version 2>&1)"
+          echo "$v"
+          case "$v" in
+            *"kotlinc-jvm $KOTLIN_VERSION "*) ;;
+            *) echo "::error::kotlinc is not $KOTLIN_VERSION"; exit 1 ;;
+          esac
+          # generate.sh finds the standard library next to kotlinc (bin/../lib/kotlin-stdlib.jar).
+          test -f "$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar"
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Build the C++ golden test (sound code only, no FFmpeg)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSONICA_WITH_FFMPEG=OFF -DSONICA_WITH_OUTPUT=OFF -DSONICA_BUILD_TOOLS=OFF
+          cmake --build build --target sonica_dsp_golden_test
+
+      - name: Regenerate the golden files with the original Kotlin
+        env:
+          # kotlinc's own default heap is small; the run that writes the files sets its own.
+          JAVA_OPTS: -Xmx1g -Xss2m
+        run: |
+          out="$RUNNER_TEMP/golden-kotlin"
+          rm -rf "$out" && mkdir -p "$out"
+          # GoldenGen reads the test cases from the folder it writes into.
+          cp tests/golden/chain_scenarios.txt "$out/"
+          JAVA="$JAVA_HOME/bin/java" tests/reference/kotlin/generate.sh "$out"
+
+      - name: The C++ against the freshly generated files
+        run: build/tests/sonica_dsp_golden_test "$RUNNER_TEMP/golden-kotlin"
+
+      - name: The Android JNI on this computer's Java, against the original Kotlin
+        # apps/android/hosttest builds libsonica for the runner's JVM and checks it byte for byte against the
+        # Kotlin app's own sound steps (EqProcessor, SoundChain). Without FFmpeg: the probe needs no songs here.
+        run: SONICA_CMAKE_ARGS=-DSONICA_WITH_FFMPEG=OFF SONICA_BUILD="$RUNNER_TEMP/android-host" JOBS=4 apps/android/hosttest/run.sh
+
+      - name: Are the committed golden files what the Kotlin makes? (report only)
+        run: |
+          out="$RUNNER_TEMP/golden-kotlin"
+          same=0; differ=""; missing=""; extra=""
+          for f in tests/golden/*; do
+            n="$(basename "$f")"
+            if [ ! -e "$out/$n" ]; then missing="$missing $n"
+            elif cmp -s "$f" "$out/$n"; then same=$((same + 1))
+            else differ="$differ $n"; fi
+          done
+          for f in "$out"/*; do
+            n="$(basename "$f")"
+            [ -e "tests/golden/$n" ] || extra="$extra $n"
+          done
+          {
+            echo "### Golden files: committed vs regenerated by the Kotlin original"
+            echo ""
+            echo "- byte-identical: $same"
+            echo "- different:${differ:- none}"
+            echo "- committed but not regenerated:${missing:- none}"
+            echo "- regenerated but not committed:${extra:- none}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$differ$missing$extra" ]; then
+            echo "::notice title=Golden files::all $same committed golden files are byte-identical to what the Kotlin original makes"
+          else
+            echo "::warning title=Golden files::the committed golden files differ from a fresh Kotlin run. Different:${differ:- none}. Not regenerated:${missing:- none}. New:${extra:- none}"
+          fi
+
+  windows:
+    name: Windows (MSVC, vcpkg FFmpeg)
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: 'C:\vcpkg-binary-cache'
+      # core: none of the port's default features (avdevice, avfilter, swscale); only what Sonica uses.
+      VCPKG_PACKAGE: "ffmpeg[core,avcodec,avformat,swresample]:x64-windows"
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find vcpkg
+        id: vcpkg
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { 'C:\vcpkg' }
+          $commit = git -C $root rev-parse HEAD
+          "root=$root" >> $env:GITHUB_OUTPUT
+          # FFMPEG_ROOT for CMake, with forward slashes: installed/x64-windows has include/ and lib/avformat.lib etc.
+          "ffmpeg_root=$($root.Replace('\', '/'))/installed/x64-windows" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          Write-Host "vcpkg $commit at $root"
+
+      # The FFmpeg port takes ~15 minutes to build the first time; vcpkg's binary cache makes later runs a download.
+      - name: Restore vcpkg's binary cache
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\vcpkg-binary-cache
+          key: vcpkg-ffmpeg-x64-windows-${{ steps.vcpkg.outputs.commit }}
+          restore-keys: vcpkg-ffmpeg-x64-windows-
+
+      - name: FFmpeg from vcpkg
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          & "${{ steps.vcpkg.outputs.root }}\vcpkg.exe" install $env:VCPKG_PACKAGE --clean-after-build
+
+      - name: Save vcpkg's binary cache
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\vcpkg-binary-cache
+          key: vcpkg-ffmpeg-x64-windows-${{ steps.vcpkg.outputs.commit }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ninja
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          ninja --version
+
+      - name: Configure
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DFFMPEG_ROOT=${{ steps.vcpkg.outputs.ffmpeg_root }}"
+
+      - name: Build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build
+
+      - name: Test
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = "${{ steps.vcpkg.outputs.root }}\installed\x64-windows\bin;$env:PATH"
+          ctest --test-dir build
+
+      - name: Smoke test sonica-play
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = "${{ steps.vcpkg.outputs.root }}\installed\x64-windows\bin;$env:PATH"
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          python .github/scripts/make_test_song.py smoke/song.wav 6 44100
+          $play = "build\tools\sonica-play\sonica-play.exe"
+          & $play --version
+          & $play smoke/song.wav --eq --preset Rock --rate 48000 --wav smoke/out.wav
+          python .github/scripts/check_wav.py smoke/out.wav 6 48000
+          & $play smoke/song.wav --eq --preset Rock --null --seconds 2
+
+  macos:
+    name: macOS (Apple Silicon, Sonica's FFmpeg)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ninja
+        run: command -v ninja || brew install ninja
+
+      - name: Restore FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/sonica-ffmpeg/macos
+          key: ffmpeg-macos-arm64-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: JOBS=3 FFMPEG_WORK="$RUNNER_TEMP/ffmpeg-work" cmake/ffmpeg/build-ffmpeg.sh macos "$HOME/sonica-ffmpeg/macos"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/sonica-ffmpeg/macos
+          key: ffmpeg-macos-arm64-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 -DFFMPEG_ROOT="$HOME/sonica-ffmpeg/macos"
+
+      - name: Build
+        run: cmake --build build --parallel 3
+
+      - name: Test
+        run: ctest --test-dir build
+
+      - name: Smoke test sonica-play
+        run: |
+          mkdir -p smoke
+          python3 .github/scripts/make_test_song.py smoke/song.wav 6 44100
+          play=build/tools/sonica-play/sonica-play
+          "$play" --version
+          "$play" smoke/song.wav --eq --preset Rock --rate 48000 --wav smoke/out.wav
+          python3 .github/scripts/check_wav.py smoke/out.wav 6 48000
+          "$play" smoke/song.wav --eq --preset Rock --null --seconds 2
+
+  ios:
+    name: iPhone (built only)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ninja
+        run: command -v ninja || brew install ninja
+
+      - name: Restore FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/sonica-ffmpeg/ios
+          key: ffmpeg-ios-arm64-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: JOBS=3 FFMPEG_WORK="$RUNNER_TEMP/ffmpeg-work" cmake/ffmpeg/build-ffmpeg.sh ios "$HOME/sonica-ffmpeg/ios"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/sonica-ffmpeg/ios
+          key: ffmpeg-ios-arm64-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      # Ninja, not Xcode: plain compile and link, no code signing (CMake's compiler checks link small iPhone
+      # programs, which works unsigned). The tests and sonica-play are built, not run, so the linker proves the
+      # engine, FFmpeg, miniaudio and the Apple frameworks fit together. CMAKE_MACOSX_BUNDLE=OFF: plain programs
+      # instead of .app bundles (sonica-play's install rule has no BUNDLE destination).
+      - name: Configure
+        run: |
+          cmake -S . -B build-ios -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_MACOSX_BUNDLE=OFF -DFFMPEG_ROOT="$HOME/sonica-ffmpeg/ios" -DSONICA_BUILD_TOOLS=ON
+
+      - name: Build
+        run: cmake --build build-ios --parallel 3
+
+      - name: What was built
+        run: |
+          find build-ios \( -name '*.a' -o -perm -u+x -type f \) -not -path '*/CMakeFiles/*' -print0 \
+            | xargs -0 file | grep -E 'Mach-O|ar archive' || true
+
+  android:
+    name: Android (NDK r28, arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          local-cache: true
+          add-to-path: false
+
+      - name: Restore FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/sonica-ffmpeg/android-arm64
+          key: ffmpeg-android-arm64-${{ env.NDK_VERSION }}-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: JOBS=4 FFMPEG_WORK="$RUNNER_TEMP/ffmpeg-work" cmake/ffmpeg/build-ffmpeg.sh android-arm64 "$HOME/sonica-ffmpeg/android-arm64"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/sonica-ffmpeg/android-arm64
+          key: ffmpeg-android-arm64-${{ env.NDK_VERSION }}-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      - name: Configure
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=24 \
+            -DFFMPEG_ROOT="$HOME/sonica-ffmpeg/android-arm64"
+
+      - name: Build
+        run: cmake --build build-android
+
+      - name: Check libsonica.so
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          so="$(find build-android -name libsonica.so -not -path '*/CMakeFiles/*' -print -quit)"
+          if [ -z "$so" ]; then echo "::error::libsonica.so was not built"; exit 1; fi
+          ls -l "$so"
+          readelf="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$readelf" -h "$so" | grep -E 'Class|Machine'
+          echo "Libraries it needs:"; "$readelf" -d "$so" | grep NEEDED || true
+          echo "Load segment alignment (16 KB pages need 0x4000):"; "$readelf" -lW "$so" | grep LOAD || true
+          # Android 15+ phones with 16 KB pages refuse libraries aligned for 4 KB.
+          if "$readelf" -lW "$so" | awk '$1=="LOAD" && $NF!="0x4000"' | grep -q .; then
+            echo "::error::libsonica.so has a LOAD segment not aligned to 16 KB"; exit 1
+          fi
+          # Only the JNI functions may be visible (FFmpeg's and the engine's own symbols stay hidden).
+          extra="$("$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only "$so" | grep -v ' T Java_com_andy_sonica_engine_SonicaNative_' || true)"
+          if [ -n "$extra" ]; then echo "::error::libsonica.so exports more than its JNI functions:"; echo "$extra"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libsonica-android-arm64-v8a
+          path: build-android/**/libsonica.so
+          if-no-files-found: error
+
+  web:
+    name: Web (Emscripten)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Which Emscripten
+        id: emsdk-version
+        run: |
+          if [ -f apps/web/EMSDK_VERSION ]; then
+            v="$(tr -d '[:space:]' < apps/web/EMSDK_VERSION)"
+            echo "Emscripten $v (apps/web/EMSDK_VERSION)"
+          else
+            v="$EMSDK_VERSION"
+            echo "::warning title=Emscripten version::apps/web/EMSDK_VERSION is missing, using the workflow's fallback $v"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ steps.emsdk-version.outputs.version }}
+          actions-cache-folder: emsdk-cache
+
+      - name: Tools
+        run: |
+          emcc --version
+          node --version
+
+      - name: Restore FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/sonica-ffmpeg/wasm
+          key: ffmpeg-wasm-emsdk${{ steps.emsdk-version.outputs.version }}-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      - name: Build FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: JOBS=4 FFMPEG_WORK="$RUNNER_TEMP/ffmpeg-work" cmake/ffmpeg/build-ffmpeg.sh wasm "$HOME/sonica-ffmpeg/wasm"
+
+      - name: Save FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/sonica-ffmpeg/wasm
+          key: ffmpeg-wasm-emsdk${{ steps.emsdk-version.outputs.version }}-${{ hashFiles('cmake/ffmpeg/build-ffmpeg.sh') }}
+
+      - name: Configure
+        run: emcmake cmake -S . -B build-web -G Ninja -DCMAKE_BUILD_TYPE=Release -DFFMPEG_ROOT="$HOME/sonica-ffmpeg/wasm"
+
+      - name: Build
+        run: cmake --build build-web
+
+      # The golden test, the decoder test, the AudioWorklet against the golden files and the engine module, all
+      # under the Node that came with Emscripten (the toolchain's CMAKE_CROSSCOMPILING_EMULATOR).
+      - name: Test (under Node)
+        run: ctest --test-dir build-web
+
+      - name: What was built
+        run: ls -lR build-web/apps/web/dist
+
+      # apps/web puts everything the browser needs in dist/, laid out as it will be served at /web/sonica/:
+      # sonica-dsp.wasm + sonica-worklet.js + sonica-dsp.js (the AudioWorklet), sonica-engine.js/.wasm, the demo page.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sonica-web
+          path: build-web/apps/web/dist/
+          if-no-files-found: error

@@ -1,0 +1,7 @@
+/* What libsonica.so exports: the JNI functions SonicaNative.kt binds to, nothing else. */
+{
+    global:
+        Java_com_andy_sonica_engine_SonicaNative_*;
+    local:
+        *;
+};

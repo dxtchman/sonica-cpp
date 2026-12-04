@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -55,6 +56,26 @@ std::vector<float> decodeAll(Decoder& d) {
     return out;
 }
 
+/** Where in the full decode `all` the frames `after` (read after a seek) really start, searching ±3000 frames
+ *  around `target`. Compares a window well past the first frames (MP3 needs a frame or two to settle). */
+long landing(const std::vector<float>& all, const std::vector<float>& after, long target) {
+    const long skip = 3000, win = 4096;
+    if (static_cast<long>(after.size() / 2) < skip + win) return 999999;
+    long best = 999999;
+    double bestErr = 1e300;
+    for (long d = -3000; d <= 3000; d++) {
+        const long at = target + skip + d;
+        if (at < 0 || static_cast<size_t>((at + win) * 2) > all.size()) continue;
+        double err = 0;
+        for (long i = 0; i < win * 2 && err < bestErr; i++) {
+            const double e = after[(skip * 2) + i] - all[at * 2 + i];
+            err += e * e;
+        }
+        if (err < bestErr) { bestErr = err; best = d; }
+    }
+    return best;
+}
+
 std::vector<float> toFloat(const std::vector<int16_t>& s) {
     std::vector<float> f(s.size());
     for (size_t i = 0; i < s.size(); i++) f[i] = s[i] * (1.0f / 32768.0f);
@@ -63,7 +84,62 @@ std::vector<float> toFloat(const std::vector<int16_t>& s) {
 
 } // namespace
 
-int main() {
+void fileTests(const std::string& dir) {
+    {
+        // An MP3 with an encoder-delay header: its sound starts 25 ms into its timestamps.
+        auto d = Decoder::open(dir + "/lame.mp3", {}, nullptr);
+        check(d && d->format().label() == "MP3 64 kbps", "MP3 quality tag like the Kotlin's: " + (d ? d->format().label() : ""));
+        const auto all = d ? decodeAll(*d) : std::vector<float>{};
+        check(std::labs(static_cast<long>(all.size() / 2) - 132300) < 1200, "MP3 decodes gapless to 3 s (" + std::to_string(all.size() / 2) + " frames)");
+        for (int ms : {700, 1000, 1500, 2200}) {
+            auto s = Decoder::open(dir + "/lame.mp3", {}, nullptr);
+            if (!s) break;
+            s->seek(ms);
+            std::vector<float> after;
+            while (after.size() < 8000 * 2 && s->read(after) > 0) {}
+            const long off = landing(all, after, static_cast<long>(ms) * 44100 / 1000);
+            check(off == 0, "MP3 seek to " + std::to_string(ms) + " ms lands exactly (off by " + std::to_string(off) + " frames)");
+        }
+        Decoder::Options o;
+        o.startMs = 1000;
+        auto s = Decoder::open(dir + "/lame.mp3", o, nullptr);
+        std::vector<float> after;
+        while (s && after.size() < 8000 * 2 && s->read(after) > 0) {}
+        check(landing(all, after, 44100) == 0, "starting an MP3 at 1 s is exact");
+    }
+    {
+        auto d = Decoder::open(dir + "/twostreams.mka", {}, nullptr);
+        check(d && d->format().codec == "MP3" && d->rate() == 44100 && d->channels() == 2,
+              "two audio tracks: plays the first, like the Kotlin app (" + (d ? d->format().label() : "") + ")");
+    }
+    {
+        auto d = Decoder::open(dir + "/ratechange.mp3", {}, nullptr);
+        std::vector<float> all;
+        int n = 0;
+        while (d && (n = d->read(all)) > 0) {}
+        const double secs = all.size() / 2 / 44100.0;
+        check(d && n == 0 && secs > 3.9 && secs < 4.3, "a stream that switches from 44.1 to 22.05 kHz keeps its speed (" + std::to_string(secs) + " s of 4)");
+    }
+    {
+        auto d = Decoder::open(dir + "/broken.flac", {}, nullptr);
+        check(d && d->format().label() == "FLAC 16-bit 22.0 kHz", "FLAC quality tag like the Kotlin's: " + (d ? d->format().label() : ""));
+        std::vector<float> all;
+        int n = 0;
+        while (d && (n = d->read(all)) > 0) {}
+        const double secs = all.size() / 2 / 22050.0;
+        check(d && n == 0 && secs > 3.5, "a damaged FLAC plays past the damage to the end (" + std::to_string(secs) + " s of 4)");
+    }
+    {
+        auto d = Decoder::open(dir + "/lame.mp3", {}, nullptr);
+        if (d) d->seek(10000000);
+        check(d && d->positionMs() <= d->durationMs(), "the position never goes past the end");
+        if (d) d->abort();
+        std::vector<float> out;
+        check(d && d->read(out) == -1, "abort() stops reading");
+    }
+}
+
+int main(int argc, char** argv) {
     const int rate = 44100;
     const int frames = rate * 3;
 
@@ -75,7 +151,7 @@ int main() {
         check(d != nullptr, "opens a stereo WAV " + err);
         if (d) {
             check(d->rate() == rate && d->channels() == 2, "44.1 kHz stereo");
-            check(d->format().codec == "WAV" && d->format().bits == 16 && d->format().lossless, "quality tag: " + d->format().label());
+            check(d->format().label() == "WAV 16-bit 44.1 kHz" && d->format().lossless, "quality tag: " + d->format().label());
             check(std::llabs(d->durationMs() - 3000) <= 1, "3 seconds long");
             check(decodeAll(*d) == toFloat(pcm), "every sample exact");
             const int64_t ms = 1234;
@@ -133,6 +209,34 @@ int main() {
         auto d = Decoder::open("/nonexistent/song.flac", {}, &err);
         check(d == nullptr && !err.empty(), "a missing file says why: " + err);
     }
+    {
+        // Not sound at all (a program or a broken download named .mp3) must not play as noise.
+        const auto path = (std::filesystem::temp_directory_path() / "sonica_not_sound.mp3").string();
+        {
+            std::ofstream o(path, std::ios::binary);
+            uint32_t x = 0x9E3779B9u;
+            o.write("\x7f" "ELF\x02\x01\x01", 7);
+            for (int i = 0; i < 131072; i++) {
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                const char c = static_cast<char>(x >> 24);
+                o.write(&c, 1);
+            }
+        }
+        std::string err;
+        auto d = Decoder::open(path, {}, &err);
+        check(d == nullptr, "random bytes are refused, not played: " + err);
+        std::filesystem::remove(path);
+    }
+    {
+        check(parseGainTag("-6.54 dB") == -6.54f, "ReplayGain tag -6.54 dB");
+        check(parseGainTag("+3,2 dB") == 3.2f, "ReplayGain tag with a decimal comma");
+        check(parseGainTag("gain: 30 dB") == 24.0f, "ReplayGain tag clamped to 24 dB");
+        check(!parseGainTag("none").has_value(), "no number, no gain");
+    }
+    if (argc > 1)
+        fileTests(argv[1]);
+    else
+        std::printf("(no test-file folder given: skipping the MP3/FLAC/MKA checks)\n");
     std::printf("\n%d failed\n", gFailures);
     return gFailures == 0 ? 0 : 1;
 }

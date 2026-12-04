@@ -22,7 +22,7 @@ if [ -z "$java" ]; then
 fi
 
 if command -v kotlinc >/dev/null 2>&1; then
-    kotlinc -nowarn "${sources[@]}" -d "$work/classes" 2>&1 | grep -v '^warning' || true
+    kotlinc -nowarn "${sources[@]}" -d "$work/classes"
     stdlib="$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib/kotlin-stdlib.jar"
 else
     cache="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1"

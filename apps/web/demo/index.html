@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Sonica Sound Chain</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --panel: #ffffff; --text: #1d1c1a; --muted: #6b6862; --line: #e2dfd8;
+    --accent: #6a4cff; --accent-soft: #e9e4ff; --cut: #d9534f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141416; --panel: #1d1d21; --text: #ecebe8; --muted: #9a978f; --line: #2e2e34;
+            --accent: #9d86ff; --accent-soft: #2a2546; --cut: #ff7b72; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { margin: 0 0 20px; color: var(--muted); }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  audio { width: 100%; margin-top: 12px; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; margin: 8px 0; }
+  label { display: inline-flex; gap: 8px; align-items: center; }
+  select, input[type=file] { font: inherit; color: inherit; max-width: 100%; }
+  select { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+  input[type=range] { width: 200px; accent-color: var(--accent); }
+  input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+  .value { font-variant-numeric: tabular-nums; min-width: 3.5em; color: var(--muted); }
+  #status { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #status.error { color: var(--cut); }
+  .bands { display: flex; gap: 3px; align-items: stretch; height: 120px; margin-top: 12px; }
+  .band { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .band .bar { flex: 1; position: relative; background: var(--accent-soft); border-radius: 4px; overflow: hidden; }
+  .band .bar::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px solid var(--line); }
+  .band .fill { position: absolute; left: 0; right: 0; background: var(--accent); }
+  .band .fill.cut { background: var(--cut); }
+  .band .hz { font-size: 10px; color: var(--muted); text-align: center; white-space: nowrap; overflow: hidden; margin-top: 2px; }
+  .off .bands { opacity: .35; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sonica sound chain</h1>
+  <p class="lead">A local song through Sonica's own C++ sound chain, compiled to WebAssembly and running in an
+    AudioWorklet: the same code and the same numbers as the PC, Android and iPhone apps.</p>
+
+  <section>
+    <input id="file" type="file" accept="audio/*">
+    <audio id="audio" controls></audio>
+    <div id="status">Pick a song to start.</div>
+  </section>
+
+  <section id="eqPanel" class="off">
+    <div class="row">
+      <label><input id="eqOn" type="checkbox"> EQ</label>
+      <label>Preset <select id="preset" disabled></select></label>
+      <label>Bands <select id="bandCount" disabled>
+        <option value="10">10</option><option value="15">15</option><option value="31">31</option>
+      </select></label>
+    </div>
+    <div class="bands" id="bands"></div>
+  </section>
+
+  <section>
+    <div class="row">
+      <label>Width <input id="width" type="range" min="0" max="2" step="0.05" value="1" disabled></label>
+      <span class="value" id="widthValue">1.00</span>
+    </div>
+    <div class="row">
+      <label><input id="crossfeed" type="checkbox" disabled> Crossfeed</label>
+      <label><input id="bitPerfect" type="checkbox" disabled> Bit-perfect (chain off)</label>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+import { createSonicaNode } from '../sonica-dsp.js';
+
+const $ = (id) => document.getElementById(id);
+const audio = $('audio');
+let ctx = null;
+let sonica = null;
+let starting = null;
+
+function status(text, isError = false) {
+  $('status').textContent = text;
+  $('status').classList.toggle('error', isError);
+}
+
+function hzLabel(f) {
+  return f >= 1000 ? (f / 1000).toFixed(f % 1000 ? 1 : 0).replace('.0', '') + 'k' : String(Math.round(f));
+}
+
+function showState(s) {
+  $('eqOn').checked = !!s.eqOn;
+  $('eqPanel').classList.toggle('off', !s.eqOn || !!s.bitPerfect);
+  $('width').value = s.width;
+  $('widthValue').textContent = Number(s.width).toFixed(2);
+  $('crossfeed').checked = !!s.crossfeed;
+  $('bitPerfect').checked = !!s.bitPerfect;
+  $('bandCount').value = String(s.bandCount);
+  const box = $('bands');
+  box.replaceChildren();
+  const range = 12; // dB shown each way
+  s.bands.forEach((db, i) => {
+    const band = document.createElement('div');
+    band.className = 'band';
+    band.title = `${hzLabel(s.freqs[i])} Hz: ${db.toFixed(1)} dB`;
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const fill = document.createElement('div');
+    const h = Math.min(Math.abs(db), range) / range * 50;
+    fill.className = 'fill' + (db < 0 ? ' cut' : '');
+    fill.style.height = h + '%';
+    fill.style[db < 0 ? 'top' : 'bottom'] = '50%';
+    bar.append(fill);
+    const hz = document.createElement('div');
+    hz.className = 'hz';
+    hz.textContent = s.bands.length <= 15 ? hzLabel(s.freqs[i]) : '';
+    band.append(bar, hz);
+    box.append(band);
+  });
+  status(`Sonica ${sonica.version} sound chain (WebAssembly) at ${s.sampleRate} Hz` +
+    (s.transparent ? ', passing the sound through untouched' : `, clipping guard ${s.guardDb.toFixed(1)} dB`));
+}
+
+async function start() {
+  ctx = new AudioContext({ latencyHint: 'playback' });
+  sonica = await createSonicaNode(ctx);
+  ctx.createMediaElementSource(audio).connect(sonica.node).connect(ctx.destination);
+
+  const groups = new Map();
+  for (const p of sonica.presets) {
+    if (!groups.has(p.group)) groups.set(p.group, []);
+    groups.get(p.group).push(p);
+  }
+  const select = $('preset');
+  for (const [group, list] of groups) {
+    const og = document.createElement('optgroup');
+    og.label = group || 'Presets';
+    for (const p of list) og.append(new Option(p.name, String(p.index)));
+    select.append(og);
+  }
+  for (const id of ['preset', 'bandCount', 'width', 'crossfeed', 'bitPerfect']) $(id).disabled = false;
+  sonica.onstate = showState;
+  sonica.onerror = (m) => status(m, true);
+  showState(sonica.state);
+}
+
+function ensureStarted() {
+  if (!starting) starting = start().catch((e) => { status(String(e.message || e), true); starting = null; throw e; });
+  return starting;
+}
+
+$('file').addEventListener('change', async () => {
+  const file = $('file').files[0];
+  if (!file) return;
+  if (audio.src) URL.revokeObjectURL(audio.src);
+  audio.src = URL.createObjectURL(file);
+  try { await ensureStarted(); } catch { return; }
+  await ctx.resume().catch(() => {});
+  audio.play().catch(() => {});
+});
+audio.addEventListener('play', () => { if (ctx) ctx.resume().catch(() => {}); });
+
+const report = (p) => p && p.catch((e) => status(String(e.message || e), true));
+const applyPreset = () => sonica && report(sonica.setPreset(Number($('preset').value), Number($('bandCount').value)));
+$('preset').addEventListener('change', applyPreset);
+$('bandCount').addEventListener('change', applyPreset);
+$('eqOn').addEventListener('change', async () => {
+  try { await ensureStarted(); } catch { return; }
+  report(sonica.setSettings({ eqOn: $('eqOn').checked }));
+});
+$('width').addEventListener('input', () => {
+  $('widthValue').textContent = Number($('width').value).toFixed(2);
+  if (sonica) report(sonica.setSettings({ width: Number($('width').value) }));
+});
+$('crossfeed').addEventListener('change', () => sonica && report(sonica.setSettings({ crossfeed: $('crossfeed').checked })));
+$('bitPerfect').addEventListener('change', () => sonica && report(sonica.setSettings({ bitPerfect: $('bitPerfect').checked })));
+</script>
+</body>
+</html>

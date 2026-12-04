@@ -27,6 +27,9 @@
 #include "sonica/ring_buffer.hpp"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <psapi.h>
 #else
@@ -113,14 +116,14 @@ public:
         }
     }
 
-    /** Appends up to about a block of stereo frames to out; false at the end of the song. */
+    /** Appends up to about a block of stereo frames to out; false at the end of the song (or an error). */
     bool next(std::vector<float>& out) {
         if (done_) return false;
         raw_.clear();
         const int n = dec_.read(raw_);
         if (n < 0) {
             std::fprintf(stderr, "\n%s\n", dec_.error().c_str());
-            done_ = true;
+            failed_ = true;
         }
         if (n <= 0) {
             done_ = true;
@@ -133,16 +136,14 @@ public:
         const int inCh = dec_.channels();
         shaped_.resize(static_cast<size_t>(n) * 2);
         // Untouched sound skips the chain (bit-perfect when nothing is on).
-        int ch = inCh;
         if (inCh == 2 && chain_.isTransparent(2)) {
             shaped_.assign(raw_.begin(), raw_.begin() + n * 2);
         } else {
             for (int f = 0; f < n; f += kBlock) {
                 const int m = std::min(kBlock, n - f);
-                ch = chain_.process(raw_.data() + static_cast<size_t>(f) * inCh, inCh, m, shaped_.data() + static_cast<size_t>(f) * 2);
+                chain_.process(raw_.data() + static_cast<size_t>(f) * inCh, inCh, m, shaped_.data() + static_cast<size_t>(f) * 2);
             }
         }
-        (void)ch;
         if (resample_) {
             resampler_.push(shaped_.data(), n);
             pullResampled(out);
@@ -151,6 +152,8 @@ public:
         }
         return true;
     }
+
+    bool failed() const { return failed_; }
 
 private:
     static constexpr int kBlock = 512;
@@ -165,6 +168,7 @@ private:
     Resampler resampler_;
     bool resample_ = false;
     bool done_ = false;
+    bool failed_ = false;
     std::vector<float> raw_, shaped_;
 };
 
@@ -182,14 +186,21 @@ bool writeWav(const std::string& path, Decoder& dec, const SoundSettings& s, int
     Pipeline p(dec, s, outRate);
     std::vector<float> buf;
     uint64_t frames = 0;
-    const uint64_t limit = seconds > 0 ? static_cast<uint64_t>(seconds * outRate) : UINT64_MAX;
+    // A WAV's sizes are 32-bit: stop before 4 GB rather than write a broken file (about 93 min at 96 kHz).
+    const uint64_t maxFrames = (0xFFFFFFFFull - 64) / 8;
+    uint64_t limit = seconds > 0 ? static_cast<uint64_t>(seconds * outRate) : UINT64_MAX;
+    bool truncated = false;
+    if (limit > maxFrames) limit = maxFrames;
     const auto t0 = std::chrono::steady_clock::now();
     const double cpu0 = cpuSeconds();
     while (!gStop && frames < limit) {
         buf.clear();
         if (!p.next(buf)) break;
         uint64_t n = buf.size() / 2;
-        n = std::min(n, limit - frames);
+        if (n > limit - frames) {
+            n = limit - frames;
+            truncated = limit == maxFrames;
+        }
         o.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(n * 8));
         frames += n;
     }
@@ -201,7 +212,8 @@ bool writeWav(const std::string& path, Decoder& dec, const SoundSettings& s, int
     const double audio = static_cast<double>(frames) / outRate;
     std::printf("Wrote %.1f s of sound to %s in %.2f s (%.0fx faster than playing), %.2f s of CPU, peak memory %.1f MB\n",
                 audio, path.c_str(), wall, wall > 0 ? audio / wall : 0.0, cpu, peakMemoryMb());
-    return true;
+    if (truncated) std::fprintf(stderr, "Stopped at the WAV format's 4 GB limit\n");
+    return !p.failed() && o.good();
 }
 
 bool play(Decoder& dec, const Args& a) {
@@ -211,18 +223,21 @@ bool play(Decoder& dec, const Args& a) {
     cfg.channels = 2;
     cfg.deviceId = a.device;
     cfg.nullBackend = a.nullOut;
-    // Two seconds of sound between the decoder and the card: plenty for a slow disk, nothing for memory.
-    FloatRing ring(static_cast<size_t>(dec.rate() > 48000 ? dec.rate() : 48000) * 2 * 2 * 2);
     std::atomic<uint64_t> played{0};
-    std::atomic<uint64_t> gaps{0};
-    std::atomic<bool> feeding{true};
+    std::atomic<uint64_t> gaps{0};       // times the sound ran dry while there was more to come
+    std::atomic<bool> producerDone{false};
+    std::atomic<bool> wasShort{false};
+    FloatRing* ringPtr = nullptr;
     std::string err;
     const bool ok = out.open(cfg, [&](float* o, int frames, int ch) {
         const size_t want = static_cast<size_t>(frames) * ch;
-        const size_t got = ring.read(o, want);
+        const size_t got = ringPtr ? ringPtr->read(o, want) : 0;
         if (got < want) {
             std::memset(o + got, 0, (want - got) * sizeof(float));
-            if (feeding) gaps++;
+            // One gap per dry spell (not per callback), and the natural end of the song isn't one.
+            if (!producerDone.load(std::memory_order_relaxed) && !wasShort.exchange(true)) gaps++;
+        } else {
+            wasShort.store(false, std::memory_order_relaxed);
         }
         played += got / ch;
     }, &err);
@@ -231,12 +246,15 @@ bool play(Decoder& dec, const Args& a) {
         return false;
     }
     const int rate = out.sampleRate();
+    // Two seconds of finished sound between the decoder and the card, at the card's rate.
+    FloatRing ring(static_cast<size_t>(rate) * 2 * 2);
+    ringPtr = &ring;
     std::printf("Playing on %s (%s) at %d Hz%s\n", out.deviceName().c_str(), out.backendName().c_str(), rate,
                 rate != dec.rate() ? " (converted by Sonica's resampler)" : "");
     Pipeline p(dec, a.s, rate);
     std::vector<float> buf;
-    // Fill a little before starting so the first moments don't stutter.
     size_t pending = 0;
+    bool more = true;
     auto feed = [&]() -> bool {
         if (pending >= buf.size()) {
             buf.clear();
@@ -246,24 +264,43 @@ bool play(Decoder& dec, const Args& a) {
         pending += ring.write(buf.data() + pending, buf.size() - pending);
         return true;
     };
-    bool more = true;
-    while (more && ring.readable() < ring.capacity() / 4) more = feed();
-    out.start();
+    // Fill up before starting so the first moments don't stutter.
+    while (more && ring.writable() > 0 && pending >= buf.size()) more = feed();
+    if (!out.start()) {
+        std::fprintf(stderr, "The sound device didn't start\n");
+        return false;
+    }
     const uint64_t limit = a.seconds > 0 ? static_cast<uint64_t>(a.seconds * rate) : UINT64_MAX;
     const double cpu0 = cpuSeconds();
     const auto t0 = std::chrono::steady_clock::now();
     auto lastShown = t0;
+    const size_t lowWater = ring.capacity() / 2;
+    bool lost = false;
     while (!gStop && played < limit) {
-        if (more && ring.writable() > 0) {
-            more = feed();
-            if (pending < buf.size()) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        } else if (!more && ring.readable() == 0) {
+        if (out.deviceLost()) {
+            lost = true;
+            break;
+        }
+        if (more) {
+            // Top up in one burst whenever the ring is below half full, then sleep until it next will be:
+            // about one wake-up a second instead of fifty.
+            if (ring.readable() < lowWater || pending < buf.size()) {
+                while (more && ring.writable() > 0) {
+                    more = feed();
+                    if (pending < buf.size()) break; // ring full
+                }
+                if (!more) producerDone = true;
+            }
+            const size_t above = ring.readable() > lowWater ? ring.readable() - lowWater : 0;
+            const auto ms = std::clamp<long long>(static_cast<long long>(above / 2 * 1000 / rate), 10, 1000);
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        } else if (ring.readable() == 0) {
             break;
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         const auto now = std::chrono::steady_clock::now();
-        if (now - lastShown > std::chrono::seconds(1)) {
+        if (now - lastShown >= std::chrono::seconds(1)) {
             lastShown = now;
             const double pos = a.startS + static_cast<double>(played) / rate;
             std::printf("\r  %d:%02d / %d:%02d", static_cast<int>(pos) / 60, static_cast<int>(pos) % 60,
@@ -271,14 +308,19 @@ bool play(Decoder& dec, const Args& a) {
             std::fflush(stdout);
         }
     }
-    feeding = false;
+    producerDone = true;
+    // Let what the device and the sound server still hold come out before stopping (PulseAudio/PipeWire drop
+    // it on stop): the song's last reverb tail.
+    if (!gStop && !lost && played < limit) std::this_thread::sleep_for(std::chrono::milliseconds(out.bufferedMs()));
     out.stop();
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const double cpu = cpuSeconds() - cpu0;
-    std::printf("\nPlayed %.1f s; CPU %.2f%% of one core; peak memory %.1f MB; %llu gaps\n",
-                static_cast<double>(played) / rate, wall > 0 ? 100.0 * cpu / wall : 0.0, peakMemoryMb(),
-                static_cast<unsigned long long>(gaps.load()));
-    return true;
+    const double secs = static_cast<double>(played) / rate;
+    std::printf("\nPlayed %.1f s", secs);
+    if (secs > 0.5 && wall > 0) std::printf("; CPU %.2f%% of one core", 100.0 * cpu / wall);
+    std::printf("; peak memory %.1f MB; %llu gaps\n", peakMemoryMb(), static_cast<unsigned long long>(gaps.load()));
+    if (lost) std::fprintf(stderr, "The sound device went away\n");
+    return !p.failed() && !lost;
 }
 
 } // namespace
@@ -322,7 +364,7 @@ int main(int argc, char** argv) {
         else if (k == "--crossfeed") a.s.crossfeed = true;
         else if (k == "--vocals") a.s.vocals = num();
         else if (k == "--bitperfect") a.s.bitPerfect = true;
-        else if (k == "--start") a.startS = num();
+        else if (k == "--start") a.startS = std::max(0.0f, num());
         else if (k == "--seconds") a.seconds = num();
         else if (k == "--wav") a.wav = val();
         else if (k == "--rate") a.rate = std::atoi(val().c_str());

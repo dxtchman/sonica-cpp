@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "sonica/kt.hpp"
+#include "sonica/parse.hpp"
 
 namespace sonica::EqMath {
 
@@ -50,7 +51,7 @@ bool parseFloat(std::string s, float& out) {
         }
     }
     char* end = nullptr;
-    const float v = std::strtof(s.c_str(), &end);
+    const float v = strtofC(s.c_str(), &end);
     if (end != s.c_str() + s.size()) return false;
     out = v;
     return true;
@@ -65,6 +66,10 @@ std::string trim(const std::string& s) {
 }
 
 Preset p(const char* name, const char* group, std::initializer_list<float> v) { return Preset{name, group, v}; }
+
+bool validFilter(double fc, double q, double gain) {
+    return fc > 0 && q > 0 && std::isfinite(fc) && std::isfinite(q) && std::isfinite(gain);
+}
 
 } // namespace
 
@@ -124,6 +129,8 @@ std::string freqLabel(float f) {
 
 std::vector<float> resample(const std::vector<float>& values, const std::vector<float>& from, const std::vector<float>& to) {
     std::vector<float> out(to.size());
+    // Kotlin throws for these (index out of bounds); the C++ returns zeros rather than read past the end.
+    if (!values.empty() && (from.empty() || values.size() < from.size())) return out;
     for (size_t i = 0; i < to.size(); i++) {
         const float f = to[i];
         if (values.empty()) {
@@ -226,7 +233,9 @@ void design(double sr, BiquadCoef* coef, bool* active, bool on, const AutoEqProf
     const int autoN = AutoEqFormat::MAX_FILTERS;
     for (int i = 0; i < autoN; i++) {
         const AutoEqFilter* f = (ap && i < static_cast<int>(ap->filters.size())) ? &ap->filters[i] : nullptr;
-        active[i] = f != nullptr && std::fabs(f->gain) > 0.05 && f->fc < sr * 0.45;
+        // Sonica's own rule, not the Kotlin's: a filter with Q or frequency <= 0 or a NaN would make every sample
+        // NaN, so it is left out (valid settings come out exactly as in the Kotlin).
+        active[i] = f != nullptr && std::fabs(f->gain) > 0.05 && f->fc < sr * 0.45 && validFilter(f->fc, f->q, f->gain);
         if (f != nullptr && active[i]) {
             if (f->type == "LSC")
                 Biquad::shelf(coef[i], f->fc, f->gain, sr, false, f->q);
@@ -239,15 +248,15 @@ void design(double sr, BiquadCoef* coef, bool* active, bool on, const AutoEqProf
     const int n = static_cast<int>(std::min({bands.size(), freqs.size(), qs.size(), static_cast<size_t>(MAX_BANDS)}));
     for (int i = 0; i < MAX_BANDS; i++) {
         const double g = (on && i < n) ? static_cast<double>(bands[i]) : 0.0;
-        active[autoN + i] = std::fabs(g) > 0.05 && i < n && freqs[i] < sr * 0.45;
+        active[autoN + i] = std::fabs(g) > 0.05 && i < n && freqs[i] < sr * 0.45 && validFilter(freqs[i], qs[i], g);
         if (active[autoN + i]) Biquad::peaking(coef[autoN + i], freqs[i], qs[i], g, sr);
     }
     const int shelves = autoN + MAX_BANDS;
     const double bs = on ? static_cast<double>(bass) : 0.0;
-    active[shelves] = std::fabs(bs) > 0.05;
+    active[shelves] = std::fabs(bs) > 0.05 && std::isfinite(bs);
     if (active[shelves]) Biquad::shelf(coef[shelves], 105.0, bs, sr, false);
     const double tr = on ? static_cast<double>(treble) : 0.0;
-    active[shelves + 1] = std::fabs(tr) > 0.05 && 7500.0 < sr * 0.45;
+    active[shelves + 1] = std::fabs(tr) > 0.05 && 7500.0 < sr * 0.45 && std::isfinite(tr);
     if (active[shelves + 1]) Biquad::shelf(coef[shelves + 1], 7500.0, tr, sr, true);
 }
 

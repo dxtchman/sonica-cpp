@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Builds Sonica's own small FFmpeg: audio only, the decoders and file formats a music library has, no network
 # code (the engine downloads songs itself), no external libraries, LGPL. A few MB instead of the usual 60+, and
-# the same FFmpeg version on every platform, so every platform decodes the same way.
+# the same FFmpeg version on every platform: lossless formats decode identically everywhere; lossy ones (MP3, AAC,
+# Opus, Vorbis) to within float rounding, since FFmpeg uses each CPU's own SIMD code for them.
+# On x86-64 Linux/Intel Macs it needs nasm (FFmpeg's assembly).
 #
 #   cmake/ffmpeg/build-ffmpeg.sh <platform> <install dir>
 #
@@ -30,12 +32,12 @@ make distclean >/dev/null 2>&1 || true
 
 # What a music library holds. Float decoders only where FFmpeg has both (mp3float, aac), as the desktop app uses.
 decoders="flac,alac,mp3float,mp2float,aac,aac_latm,opus,vorbis,ape,wavpack,tta,wmav1,wmav2,wmapro,wmalossless,\
-ac3,eac3,dca,truehd,mlp,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,\
+ac3,eac3,dca,truehd,mlp,mpc7,mpc8,tak,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,\
 pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,\
 pcm_u8,pcm_s8,pcm_alaw,pcm_mulaw,pcm_s16le_planar,pcm_s24le_planar,pcm_s32le_planar,pcm_bluray,pcm_dvd"
-demuxers="flac,mp3,aac,mov,ogg,matroska,wav,w64,aiff,ape,wv,tta,asf,dsf,caf,ac3,eac3,dts,truehd,mlp,mpc,mpc8,loas,latm,\
+demuxers="flac,mp3,aac,mov,ogg,matroska,wav,w64,aiff,ape,wv,tta,asf,dsf,iff,caf,ac3,eac3,dts,truehd,mlp,mpc,mpc8,tak,loas,\
 pcm_s16le,pcm_s16be,pcm_s24le,pcm_f32le"
-parsers="flac,mpegaudio,aac,aac_latm,opus,vorbis,ac3,dca,mlp"
+parsers="flac,mpegaudio,aac,aac_latm,opus,vorbis,ac3,dca,mlp,mpc,tak"
 
 common=(
     --prefix="$prefix"

@@ -33,7 +33,9 @@ public:
         /** Windows: WASAPI exclusive mode (bit-perfect). */
         bool exclusive = false;
         /** How much sound the card is handed at a time: bigger is lighter on the CPU, smaller reacts faster. */
-        int periodMs = 20;
+        int periodMs = 40;
+        /** Low-latency mode (Room Tune measuring); music uses the battery-friendly default. */
+        bool lowLatency = false;
         /** Testing: miniaudio's null device (no sound card needed, the clock still runs). */
         bool nullBackend = false;
     };
@@ -52,6 +54,10 @@ public:
     /** The rate the samples must be at (the device's, when it couldn't take the asked-for one). */
     int sampleRate() const;
     int channels() const;
+    /** True once the device stopped on its own (unplugged, sound server restarted): reopen or give up. */
+    bool deviceLost() const;
+    /** How long sound handed to the device takes to come out of it (its buffers), for draining at the end. */
+    int bufferedMs() const;
     /** "PipeWire", "PulseAudio", "WASAPI", "Core Audio", ... */
     std::string backendName() const;
     std::string deviceName() const;

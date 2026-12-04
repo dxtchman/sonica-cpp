@@ -11,8 +11,18 @@ namespace sonica {
 
 using kt::PI;
 
-void SoundChain::configure(const SoundSettings& s, double sampleRate) {
+void SoundChain::configure(const SoundSettings& in, double sampleRate) {
     configured_ = true;
+    // Sonica's own rule: a NaN/Inf level from corrupt settings means "as recorded" (the Kotlin would make every
+    // sample NaN). Valid settings are untouched.
+    SoundSettings s = in;
+    auto finiteOr = [](float v, float d) { return std::isfinite(v) ? v : d; };
+    s.preamp = finiteOr(s.preamp, 0.0f);
+    s.replayGainDb = finiteOr(s.replayGainDb, 0.0f);
+    s.balance = finiteOr(s.balance, 0.0f);
+    s.width = finiteOr(s.width, 1.0f);
+    s.vocals = finiteOr(s.vocals, 1.0f);
+    if (s.correction) s.correction->preamp = finiteOr(s.correction->preamp, 0.0f);
     sr_ = sampleRate > 0 ? sampleRate : 44100.0;
     const bool bp = s.bitPerfect;
     const bool on = s.eqOn && !bp;
@@ -45,14 +55,46 @@ void SoundChain::configure(const SoundSettings& s, double sampleRate) {
     vocalTarget_ = bp ? 1.0 : kt::coerceIn(static_cast<double>(s.vocals), 0.0, 1.0);
 }
 
+void SoundChain::prepareFx() {
+    if (echo_[0].empty()) {
+        echo_[0].assign(kEchoLen, 0.0f);
+        echo_[1].assign(kEchoLen, 0.0f);
+    }
+}
+
 void SoundChain::flush() {
     for (auto& st : state_) st.fill(0.0);
     cfL_ = 0.0;
     cfR_ = 0.0;
     limEnv_ = 0.0;
     for (auto& f : fxS_) f.fill(0.0);
-    for (auto& e : echo_) std::fill(e.begin(), e.end(), 0.0f);
+    if (echoDirty_) {
+        for (auto& e : echo_) std::fill(e.begin(), e.end(), 0.0f);
+        echoDirty_ = false;
+    }
     echoTail_ = 0;
+}
+
+void SoundChain::tidyState() {
+    // A value under 1e-200 can't change any float output (it is far below half a step of anything a float
+    // sample brings in, and below float's smallest number), so zeroing it keeps the output bit-identical.
+    constexpr double kTiny = 1e-200;
+    bool bad = !std::isfinite(limEnv_) || !std::isfinite(cfL_) || !std::isfinite(cfR_);
+    auto tidy = [&](double& v) {
+        if (!std::isfinite(v)) bad = true;
+        else if (std::fabs(v) < kTiny) v = 0.0;
+    };
+    for (auto& st : state_)
+        for (int i : activeList_) {
+            tidy(st[i * 2]);
+            tidy(st[i * 2 + 1]);
+        }
+    for (auto& f : fxS_)
+        for (auto& v : f) tidy(v);
+    tidy(cfL_);
+    tidy(cfR_);
+    tidy(limEnv_);
+    if (bad) flush(); // one broken sample costs one block, not the rest of the song
 }
 
 bool SoundChain::fxOn() const {
@@ -87,9 +129,9 @@ int SoundChain::process(const float* input, int inCh, int frames, float* out) {
         if (out != input) std::memmove(out, input, sizeof(float) * static_cast<size_t>(frames) * ch);
         return ch;
     }
-    if (echoTail_ > 0 && echo_[0].empty()) {
-        echo_[0].assign(kEchoLen, 0.0f);
-        echo_[1].assign(kEchoLen, 0.0f);
+    if (echoTail_ > 0) {
+        prepareFx(); // already done off the audio thread when the player called prepareFx()
+        echoDirty_ = true;
     }
     const int* act = activeList_.data();
     const int nAct = static_cast<int>(activeList_.size());
@@ -193,6 +235,7 @@ int SoundChain::process(const float* input, int inCh, int frames, float* out) {
         op += ch;
     }
     if (stems && vocalTarget_ >= 0.999 && vocalNow_ >= 0.9995) vocalNow_ = 1.0;
+    tidyState();
     return ch;
 }
 

@@ -12,6 +12,20 @@ endif()
 set(_sonica_ff_libs avformat avcodec swresample avutil)
 set(FFMPEG_ROOT "${FFMPEG_ROOT}" CACHE PATH "FFmpeg install folder (include/ and lib/)")
 
+# Another FFMPEG_ROOT than last time: forget what was found in the old one.
+if(NOT "${FFMPEG_ROOT}" STREQUAL "${_SONICA_FFMPEG_LAST_ROOT}")
+    unset(SONICA_FFMPEG_INCLUDE CACHE)
+    foreach(lib IN LISTS _sonica_ff_libs)
+        unset(SONICA_FFMPEG_${lib} CACHE)
+    endforeach()
+    set(_SONICA_FFMPEG_LAST_ROOT "${FFMPEG_ROOT}" CACHE INTERNAL "")
+endif()
+
+if(CMAKE_CROSSCOMPILING AND NOT FFMPEG_ROOT)
+    message(FATAL_ERROR "Cross-compiling: pass -DFFMPEG_ROOT=<FFmpeg built for this platform> (cmake/ffmpeg/build-ffmpeg.sh), "
+                        "or -DSONICA_WITH_FFMPEG=OFF. pkg-config would find this computer's own FFmpeg.")
+endif()
+
 if(FFMPEG_ROOT)
     find_path(SONICA_FFMPEG_INCLUDE libavformat/avformat.h PATHS "${FFMPEG_ROOT}/include" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
     if(NOT SONICA_FFMPEG_INCLUDE)

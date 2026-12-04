@@ -1,6 +1,7 @@
 // One song decoded by FFmpeg: at the song's own sample rate (no resampling here), as floats, stereo (mono is
 // doubled, surround folded down; 4-channel karaoke stems stay 4). MP3/AAC encoder padding is trimmed by FFmpeg so
-// albums are gapless. Seeking is sample-exact.
+// albums are gapless. Seeking is sample-exact (also for MP3s, whose sound starts 25 ms into their timestamps).
+// Broken frames are skipped; a song only fails when it really can't be read.
 //
 // Translated from desktop/src/main/kotlin/com/andy/sonica/desktop/audio/Decoder.kt. The Kotlin decoder ran on its
 // own thread; here the decoder is a plain object and the player decides which thread reads it.
@@ -34,9 +35,16 @@ public:
         /** Extra HTTP headers for a stream ("Name: value\r\n" each). */
         std::string headers;
         int64_t startMs = 0;
+        /** MP3: seek by the table of contents / bitrate without reading through the file (for a song that is
+         *  still downloading). Faster, but a seek can land up to a frame (26 ms) off. Off = sample-exact. */
+        bool fastSeek = false;
     };
 
-    /** Opens a file or address. Returns null and sets error when it can't be played. */
+    /**
+     * Opens a file (a UTF-8 path). An address (http/https) works only with an FFmpeg that has network protocols
+     * (Linux distributions, vcpkg); Sonica's own small FFmpeg reads files, and the engine will hand it songs it
+     * fetched itself. Returns null and sets error when it can't be played.
+     */
     static std::unique_ptr<Decoder> open(const std::string& url, const Options& options, std::string* error);
 
     virtual ~Decoder() = default;
@@ -53,8 +61,10 @@ public:
     virtual int read(std::vector<float>& out) = 0;
     /** Jumps to ms; the next read starts exactly there. */
     virtual bool seek(int64_t ms) = 0;
-    /** Where the next frame read is, in ms. */
+    /** Where the next frame read is, in ms (within the song's length). */
     virtual double positionMs() const = 0;
+    /** From any thread: stops whatever FFmpeg is waiting on (a stalled stream); read() then returns -1. */
+    virtual void abort() = 0;
     virtual const std::string& error() const = 0;
 };
 
@@ -63,5 +73,8 @@ public:
  * Kotlin remix, in float. srcCh channels of interleaved src in, stereo appended to out.
  */
 void remixToStereo(const float* src, int frames, int srcCh, std::vector<float>& out);
+
+/** A REPLAYGAIN_TRACK_GAIN tag ("-6.54 dB") as dB within ±24, like the Kotlin's regex; nothing if no number. */
+std::optional<float> parseGainTag(const std::string& text);
 
 } // namespace sonica

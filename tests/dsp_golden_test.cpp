@@ -2,12 +2,14 @@
 // checks it gives the same numbers as the Kotlin did (tests/golden, written by the original Kotlin code).
 //
 // Usage: sonica_dsp_golden_test [golden dir]
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <string>

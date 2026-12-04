@@ -35,6 +35,9 @@ public:
     void resetFx() { fxLowCut = 0; fxHighpassHz = 0; fxEchoSend = 0; fxDry = 1; }
 
     void configure(const SoundSettings& s, double sampleRate);
+    /** Makes the echo's memory (1.5 MB) now, off the audio thread, before an Automix "echo out" is used. Without
+     *  it, the first block with an echo makes it inside process(). */
+    void prepareFx();
     /** Forgets the filters' memory (after a seek, or a new song that doesn't follow on). */
     void flush();
     /** Nothing to do for this many channels: the samples can go through untouched. */
@@ -53,6 +56,9 @@ private:
     static constexpr int kEchoLen = 192000;
 
     bool fxOn() const;
+    /** After each block: a NaN/Inf sample would otherwise poison the filters for the rest of the song, and
+     *  states left decaying in silence sink into the CPU-costly denormal range. Neither changes valid output. */
+    void tidyState();
 
     std::array<BiquadCoef, kCount> coef_{};
     std::array<bool, kCount> active_{};
@@ -90,6 +96,8 @@ private:
     std::vector<float> echo_[2];
     int echoPos_ = 0;
     int echoTail_ = 0;
+    /** The echo's memory holds something (so a flush has to clear it). */
+    bool echoDirty_ = false;
 
     bool altered_ = false;
 };

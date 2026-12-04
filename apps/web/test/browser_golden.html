@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Sonica Browser Golden Test</title>
+<style>
+  :root { --bg: #ffffff; --text: #1d1c1a; --ok: #1a7f37; --bad: #cf222e; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141416; --text: #ecebe8; --ok: #3fb950; --bad: #ff7b72; } }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+  main { padding: 16px; max-width: 960px; }
+  pre { white-space: pre-wrap; margin: 0; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+<pre id="log">Running...</pre>
+</main>
+<script type="module">
+// The web build in a real browser: renders the golden test signal through the real sonica node (sonica-dsp.js ->
+// AudioWorklet -> sonica-dsp.wasm) in an OfflineAudioContext (silent: nothing reaches the speakers) and compares
+// every sample with what the original Kotlin sound chain made (tests/golden). The cases with fixed settings and a
+// stereo signal; worklet_golden_test.mjs runs the rest under Node with the same worklet.
+//
+// Serve the repository root (python3 -m http.server -d <repo> 8000) and open
+//   http://localhost:8000/apps/web/test/browser_golden.html
+// Options: ?dist=<folder with sonica-dsp.js/.wasm, sonica-worklet.js>  (default /build-wasm/apps/web/dist/)
+//          &golden=<tests/golden folder>                               (default /tests/golden/)
+// The result is also in window.sonicaGolden and the page title (PASS/FAIL).
+const FRAMES = 16384;
+const q = new URLSearchParams(location.search);
+const dist = new URL(q.get('dist') || '/build-wasm/apps/web/dist/', location.href);
+const golden = new URL(q.get('golden') || '/tests/golden/', location.href);
+const logEl = document.getElementById('log');
+const lines = [];
+const log = (text, cls = '') => {
+  lines.push(cls ? `<span class="${cls}">${text}</span>` : text);
+  logEl.innerHTML = lines.join('\n');
+};
+
+async function f32(name) {
+  const r = await fetch(new URL(name, golden));
+  if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
+  return new Float32Array(await r.arrayBuffer());
+}
+
+function parseCases(text) {
+  return text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).map((l) => {
+    const kv = {};
+    for (const w of l.split(/\s+/)) { const i = w.indexOf('='); if (i > 0) kv[w.slice(0, i)] = w.slice(i + 1); }
+    return kv;
+  });
+}
+
+const num = (kv, k, d) => (kv[k] === undefined ? d : Math.fround(parseFloat(kv[k])));
+const on = (kv, k) => kv[k] === 'on';
+
+async function run() {
+  const { createSonicaNode } = await import(new URL('sonica-dsp.js', dist).href);
+  const cases = parseCases(await (await fetch(new URL('chain_scenarios.txt', golden))).text())
+    .filter((kv) => (kv.input || 'stereo') === 'stereo' && !kv.autoeq && !kv.fx && !kv.flushat);
+  const input = await f32('in_stereo.f32');
+  log(`${navigator.userAgent}\nsonica node from ${dist.href}, golden files from ${golden.href}\n`);
+  const results = [];
+  let total = 0, same = 0;
+  for (const kv of cases) {
+    const rate = parseFloat(kv.rate || '44100');
+    const ctx = new OfflineAudioContext({ numberOfChannels: 2, length: FRAMES, sampleRate: rate });
+    const sonica = await createSonicaNode(ctx);
+    await sonica.setPreset((kv.preset || 'Flat').replace(/_/g, ' '), parseInt(kv.bands || '10', 10));
+    await sonica.setSettings({
+      eqOn: on(kv, 'eq'), bass: num(kv, 'bass', 0), treble: num(kv, 'treble', 0), preamp: num(kv, 'preamp', 0),
+      autoHeadroom: (kv.guard || 'on') === 'on', replayGainDb: num(kv, 'rg', 0), mono: on(kv, 'mono'),
+      balance: num(kv, 'balance', 0), width: num(kv, 'width', 1), crossfeed: on(kv, 'crossfeed'),
+      vocals: num(kv, 'vocals', 1), bitPerfect: on(kv, 'bitperfect'),
+    });
+    const gain = num(kv, 'gain', 1);
+    const buf = ctx.createBuffer(2, FRAMES, rate);
+    for (let c = 0; c < 2; c++) {
+      const ch = buf.getChannelData(c);
+      for (let i = 0; i < FRAMES; i++) ch[i] = Math.fround(input[i * 2 + c] * gain);
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(sonica.node).connect(ctx.destination);
+    src.start(0);
+    const rendered = await ctx.startRendering();
+    const want = await f32(`chain_${kv.name}.f32`);
+    const got = new Float32Array(FRAMES * 2);
+    for (let c = 0; c < 2; c++) {
+      const ch = rendered.getChannelData(c);
+      for (let i = 0; i < FRAMES; i++) got[i * 2 + c] = ch[i];
+    }
+    const g = new Uint32Array(got.buffer), w = new Uint32Array(want.buffer);
+    let s = 0, maxDiff = 0;
+    for (let i = 0; i < g.length; i++) {
+      if (g[i] === w[i]) s++;
+      else maxDiff = Math.max(maxDiff, Math.abs(got[i] - want[i]) || Infinity);
+    }
+    total += g.length; same += s;
+    const ok = s === g.length && g.length === w.length;
+    results.push({ name: kv.name, ok, identicalPercent: (100 * s) / g.length, maxDiff });
+    log(`${ok ? 'ok  ' : 'FAIL'}  ${kv.name.padEnd(18)} ${((100 * s) / g.length).toFixed(2).padStart(6)}% bit-identical, ` +
+        `largest difference ${maxDiff}`, ok ? 'ok' : 'bad');
+  }
+  const pass = results.length > 0 && results.every((r) => r.ok);
+  log(`\n${results.length} cases, ${((100 * same) / total).toFixed(4)}% of ${total} samples bit-identical to the Kotlin: ` +
+      (pass ? 'PASS' : 'FAIL'), pass ? 'ok' : 'bad');
+  window.sonicaGolden = { pass, results };
+  document.title = pass ? 'PASS' : 'FAIL';
+}
+
+run().catch((e) => {
+  log('FAIL  ' + (e && e.stack ? e.stack : e), 'bad');
+  window.sonicaGolden = { pass: false, error: String(e) };
+  document.title = 'FAIL';
+});
+</script>
+</body>
+</html>

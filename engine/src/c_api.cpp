@@ -98,11 +98,21 @@ void sonica_chain_configure(sonica_chain* c, const sonica_sound_settings* s, dou
 }
 
 int sonica_chain_process(sonica_chain* c, const float* in, int in_channels, int frames, float* out) {
-    if (!c || !in || !out || frames <= 0) return in_channels == 4 ? 2 : in_channels;
+    if (!c || frames < 0 || (frames > 0 && (!in || !out))) return in_channels == 4 ? 2 : std::clamp(in_channels, 1, 8);
+    if (frames == 0) {
+        float dummy = 0; // a 0-frame call still updates the effects' state, as in the Kotlin
+        return c->chain.process(in ? in : &dummy, in_channels, 0, out ? out : &dummy);
+    }
     return c->chain.process(in, in_channels, frames, out);
 }
 
 int sonica_chain_is_transparent(const sonica_chain* c, int channels) { return c ? c->chain.isTransparent(channels) : 1; }
+
+int sonica_chain_altered(const sonica_chain* c) { return c && c->chain.altered() ? 1 : 0; }
+
+void sonica_chain_prepare_fx(sonica_chain* c) {
+    if (c) c->chain.prepareFx();
+}
 
 void sonica_chain_flush(sonica_chain* c) {
     if (c) c->chain.flush();

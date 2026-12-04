@@ -38,6 +38,10 @@ public:
 
     /** Consumer: reads up to n samples, returns how many there were. */
     size_t read(float* dst, size_t n) {
+        if (clearRequested_.load(std::memory_order_acquire)) {
+            clearRequested_.store(false, std::memory_order_relaxed);
+            clear();
+        }
         const size_t r = read_.load(std::memory_order_relaxed);
         const size_t w = write_.load(std::memory_order_acquire);
         const size_t size = buf_.size();
@@ -50,13 +54,16 @@ public:
         return n;
     }
 
-    /** Consumer side only (or with the producer stopped): forget everything. */
+    /** Consumer thread only (or with both sides stopped): forget everything. */
     void clear() { read_.store(write_.load(std::memory_order_acquire), std::memory_order_release); }
+    /** Any thread (a seek): the reader drops everything written so far at its next read. */
+    void requestClear() { clearRequested_.store(true, std::memory_order_release); }
 
 private:
     std::vector<float> buf_;
     std::atomic<size_t> write_{0};
     std::atomic<size_t> read_{0};
+    std::atomic<bool> clearRequested_{false};
 };
 
 } // namespace sonica
